@@ -35,40 +35,60 @@ func nativeHeight(_ svc: io_service_t) -> String {
     return "\(n.intValue)p"
 }
 
-let mode = CommandLine.arguments.dropFirst().first ?? "status"
-guard ["status", "off", "on"].contains(mode) else {
+func fail(_ message: String, code: Int32) -> Never {
+    FileHandle.standardError.write(Data("nodither: \(message)\n".utf8))
+    exit(code)
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+if args == ["-h"] || args == ["--help"] {
+    print(usage)
+    exit(0)
+}
+guard args.count <= 1, ["status", "off", "on"].contains(args.first ?? "status") else {
     FileHandle.standardError.write(Data((usage + "\n").utf8))
     exit(2)
 }
+let mode = args.first ?? "status"
 
 var iterator = io_iterator_t()
-guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebufferAP"), &iterator) == KERN_SUCCESS else {
-    FileHandle.standardError.write(Data("nodither: no IOMobileFramebufferAP services found\n".utf8))
-    exit(1)
+let matchRet = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebufferAP"), &iterator)
+guard matchRet == KERN_SUCCESS else {
+    fail("service lookup failed: \(String(cString: mach_error_string(matchRet)))", code: 1)
 }
 defer { IOObjectRelease(iterator) }
 
 var failures = 0
+var services = 0
 var externals = 0
 while case let svc = IOIteratorNext(iterator), svc != IO_OBJECT_NULL {
     defer { IOObjectRelease(svc) }
-    var name = [CChar](repeating: 0, count: MemoryLayout<io_name_t>.size)
-    IORegistryEntryGetName(svc, &name)
+    services += 1
+    var nameBuf = [CChar](repeating: 0, count: MemoryLayout<io_name_t>.size)
+    let name = IORegistryEntryGetName(svc, &nameBuf) == KERN_SUCCESS ? String(cString: nameBuf) : "?"
     let external = isExternal(svc)
     if external { externals += 1 }
 
     var note = ""
+    // Idle external pipes are written too, so a monitor plugged in later inherits the setting.
     if external && mode != "status" {
         let want: CFBoolean = (mode == "on") ? kCFBooleanTrue : kCFBooleanFalse
         let ret = IORegistryEntrySetCFProperty(svc, "enableDither" as CFString, want)
         if ret != KERN_SUCCESS {
             failures += 1
             note = "  set failed: \(String(cString: mach_error_string(ret)))"
+        } else if ditherState(svc) != (mode == "on" ? "Yes" : "No") {
+            failures += 1
+            note = "  set had no effect"
         }
     }
     let live = isLive(svc) ? "live \(nativeHeight(svc))" : "idle"
-    print("\(String(cString: name))  \(external ? "external" : "built-in")  \(live)  enableDither=\(ditherState(svc))\(note)")
+    print("\(name)  \(external ? "external" : "built-in")  \(live)  enableDither=\(ditherState(svc))\(note)")
 }
 
-if externals == 0 { print("nodither: no external displays found") }
+if services == 0 { fail("no IOMobileFramebufferAP services found (unsupported hardware?)", code: 1) }
+if externals == 0 {
+    if mode == "status" { print("nodither: no external displays found") }
+    else { fail("no external display pipes found; nothing changed", code: 1) }
+}
 exit(failures == 0 ? 0 : 1)
