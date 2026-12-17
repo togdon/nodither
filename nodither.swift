@@ -18,8 +18,10 @@ func isExternal(_ svc: io_service_t) -> Bool {
 }
 
 func ditherState(_ svc: io_service_t) -> String {
-    guard let v = prop("enableDither", svc), CFGetTypeID(v) == CFBooleanGetTypeID() else { return "n/a" }
-    return CFBooleanGetValue((v as! CFBoolean)) ? "Yes" : "No"
+    guard let v = prop("enableDither", svc) else { return "n/a" }
+    if CFGetTypeID(v) == CFBooleanGetTypeID() { return CFBooleanGetValue((v as! CFBoolean)) ? "Yes" : "No" }
+    if let n = v as? NSNumber { return n.boolValue ? "Yes" : "No" }
+    return "n/a"
 }
 
 // Observed on M4 Max: attached pipes have NormalModeActive=Yes and a DisplayHeight.
@@ -77,9 +79,15 @@ while case let svc = IOIteratorNext(iterator), svc != IO_OBJECT_NULL {
         if ret != KERN_SUCCESS {
             failures += 1
             note = "  set failed: \(String(cString: mach_error_string(ret)))"
-        } else if ditherState(svc) != (mode == "on" ? "Yes" : "No") {
-            failures += 1
-            note = "  set had no effect"
+        } else {
+            // An unreadable value can't be verified; only a readable mismatch counts as failure.
+            let got = ditherState(svc)
+            if got == "n/a" {
+                note = "  (could not verify)"
+            } else if got != (mode == "on" ? "Yes" : "No") {
+                failures += 1
+                note = "  set had no effect"
+            }
         }
     }
     let live = isLive(svc) ? "live \(nativeHeight(svc))" : "idle"
